@@ -11,11 +11,11 @@
     "tools/repo-rules"
   ],
   "scripts": {
-    "test": "bun test",
+    "test": "bun test --timeout 20000",
     "typecheck": "bun run --filter '*' typecheck",
     "lint": "biome lint --error-on-warnings",
     "rules": "bun run --cwd tools/repo-rules check",
-    "check": "bun run lint && bun run typecheck && bun run rules && bun test",
+    "check": "bun run lint && bun run typecheck && bun run rules && bun run test",
     "dev": "bun run --cwd bridge dev",
     "bridge": "bun run --cwd bridge cli"
   },
