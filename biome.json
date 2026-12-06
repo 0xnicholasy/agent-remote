@@ -10,6 +10,7 @@
       "protocol/typescript/**",
       "bridge/**",
       "providers/**",
+      "tools/**",
       "!**/node_modules",
       "!**/dist"
     ]
@@ -26,6 +27,10 @@
       "preset": "recommended",
       "style": {
         "noNonNullAssertion": "off"
+      },
+      "suspicious": {
+        "noExplicitAny": "error",
+        "noTsIgnore": "error"
       }
     }
   }

@@ -1,0 +1,17 @@
+{
+  "name": "@agentremote/repo-rules",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "Repository rules enforced as code: emoji, type suppressions, ADR immutability, Watch test isolation, shared signing vector",
+  "type": "module",
+  "scripts": {
+    "check": "bun run src/cli.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.2",
+    "typescript": "^5.6.0"
+  }
+}

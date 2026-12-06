@@ -1,6 +1,6 @@
 # Contributing
 
-Updated 2026-09-16.
+Updated 2026-12-07.
 
 Agent Remote is in Phase 0, so the design documents move faster than the code. Reading
 `docs/architecture.md` and `docs/protocol-v0.md` first will save time.
@@ -42,12 +42,7 @@ Swift and TypeScript bindings, and conformance tests in the same change. If a bi
 from an already-correct schema, fix the binding and its tests without making an artificial schema
 edit. A docs-only planning requirement does not change the wire contract.
 
-TypeScript is strict. Do not use `any` or `unknown` unless there is genuinely no alternative,
-and leave a comment explaining why when there is not. Do not silence a type error with a lint
-disable comment; fix the type.
-
-Do not put emoji in code, documentation, schemas or commit messages. Some of the environments
-this runs in render them badly or not at all.
+Use `unknown` only where nothing narrower exists, and say why in a comment.
 
 ## Pull requests
 
@@ -59,21 +54,15 @@ what was run and what it printed. New behaviour in the bridge or the protocol pa
 test in the same style as the existing ones, sized to the behaviour rather than to a coverage
 target.
 
-Run the checks that exist for the area you changed: `bun run check` at the repository root
-(`bun run lint` with Biome, `bun run typecheck` across every TypeScript workspace, then
-`bun test`), and `swift test` from
-`protocol/swift` when the Swift package changes. Watch changes need an Xcode build or test with
-a compatible installed watchOS destination, and networking/background claims require a physical
-Watch result. Record the exact checks and any unavailable toolchain or destination in the pull
-request.
+CI runs `bun run check` (Biome, typecheck, the repository rules in `tools/repo-rules`, tests) and
+`swift test` in `protocol/swift` on every pull request; run them locally before pushing. The Watch
+app is not built in CI: Watch changes need an Xcode build or test with a compatible installed
+watchOS destination, and networking/background claims require a physical Watch result. Record the
+exact checks and any unavailable toolchain or destination in the pull request. Do not invent a
+command or substitute generated-project existence for a build result.
 
-Biome lints the TypeScript workspaces with its recommended rules (`biome.json`); formatting is
-not enforced. `style/noNonNullAssertion` is off because tests and the loopback harness use
-`!` on mock, lookup, and array results they set up or length-checked themselves, and
-`bridge/src/server.ts` uses it once on a callback assigned inside a `Promise` executor. A `biome-ignore` comment needs a reason, as a type-check
-suppression does. Swift has no linter configured. Do not invent a command or substitute generated-project
-existence for a build result.
+`style/noNonNullAssertion` is off because tests and harnesses use `!` on values they set up or
+length-checked themselves.
 
-A change to an accepted decision in `docs/adr/` needs a new ADR rather than an edit to the old
-one. Proposed ADRs may be refined while their evidence gates remain open; record the evidence
-that supports acceptance when changing their status.
+Proposed ADRs may be refined while their evidence gates remain open; record the evidence that
+supports acceptance when changing their status.
