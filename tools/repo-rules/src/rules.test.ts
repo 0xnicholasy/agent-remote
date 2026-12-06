@@ -21,7 +21,10 @@ import {
 // Violating inputs are assembled at runtime so this file never contains what the rules ban.
 const ROCKET = String.fromCodePoint(0x1f680);
 const FLAG = String.fromCodePoint(0x1f1fa, 0x1f1f8);
-const WARNING_EMOJI = `⚠${String.fromCodePoint(0xfe0f)}`;
+const WARNING_SIGN = String.fromCodePoint(0x26a0);
+const WARNING_EMOJI = `${WARNING_SIGN}${String.fromCodePoint(0xfe0f)}`;
+const HEAVY_CHECK = String.fromCodePoint(0x2714);
+const HEART = String.fromCodePoint(0x2764);
 const SKIN_TONE = String.fromCodePoint(0x1f3fb);
 const directive = (name: string) => `// @ts-${name}`;
 const suppression = (rule: string) => `// ${"biome"}-ignore ${rule}: reason`;
@@ -45,11 +48,17 @@ function gitRepo(files: Record<string, string>): { root: string; run: (...args: 
 describe("no-emoji", () => {
   test("flags emoji-presentation pictographs, flags, skin tones and the emoji selector", () => {
     const found = findEmoji({ path: "docs/a.md", text: `fine\nship it ${ROCKET}\n${FLAG}\n${WARNING_EMOJI} ${SKIN_TONE}` });
-    expect(found.map((v) => v.line)).toEqual([2, 3, 3, 4, 4]);
+    expect(found.map((v) => v.line)).toEqual([2, 3, 3, 4, 4, 4]);
   });
 
-  test("allows text symbols: copyright, trademark, arrows, dashes, box drawing, a bare warning sign", () => {
-    expect(findEmoji({ path: "LICENSE", text: "© 2026 ™ a → b ↔ c — ─│ ⚠ ℹ" })).toEqual([]);
+  test("flags dingbat pictographs that clients draw as emoji even without the selector", () => {
+    const found = findEmoji({ path: "docs/a.md", text: `${WARNING_SIGN} careful\ndone ${HEAVY_CHECK}\n${HEART}` });
+    expect(found.map((v) => v.line)).toEqual([1, 2, 3]);
+  });
+
+  test("allows text symbols: copyright, trademark, information, arrows, dashes, shapes, box drawing", () => {
+    const text = String.fromCodePoint(0xa9, 0x20, 0x2122, 0x20, 0x2139, 0x20, 0x2192, 0x20, 0x2194, 0x20, 0x2014, 0x20, 0x25b6, 0x20, 0x2500, 0x2502, 0x20, 0x2713);
+    expect(findEmoji({ path: "LICENSE", text })).toEqual([]);
   });
 });
 
@@ -121,9 +130,23 @@ describe("signing-vector-shared", () => {
     expect(findVectorDrift(swift, { path: "vector.test.ts", text: commented }).map((v) => v.line)).toEqual([2]);
   });
 
-  test("an expected digest in the Swift suite must be stated too", () => {
-    const withDigest = { ...swift, text: `${swift.text}\nlet expected = """\nv1\n${"ab".repeat(32)}\n"""` };
-    expect(findVectorDrift(withDigest, { path: "vector.test.ts", text: typescript })).toHaveLength(1);
+  test("a digest expected by a test that uses the vector must be stated too", () => {
+    const test = `@Test func signs() {\n    let body = vectorBody\n    let expected = """\n    v1\n    ${"ab".repeat(32)}\n    """\n}`;
+    const withDigest = { ...swift, text: `${swift.text}\n${test}` };
+    expect(findVectorDrift(withDigest, { path: "vector.test.ts", text: typescript }).map((v) => v.line)).toEqual([12]);
+  });
+
+  test("a test that does not use the vector may use any fixture digest", () => {
+    const test = `@Test func hashesFixture() {\n    #expect(hash(fixture) == "${"cd".repeat(32)}")\n}`;
+    const withFixture = { ...swift, text: `${swift.text}\n${test}` };
+    expect(findVectorDrift(withFixture, { path: "vector.test.ts", text: typescript })).toEqual([]);
+  });
+
+  test("a trailing comment on a vector constant is ignored, a // inside the literal is not", () => {
+    const commented = { ...swift, text: swift.text.replace('"key_4217872d"', '"key_4217872d" // the documented key id') };
+    expect(findVectorDrift(commented, { path: "vector.test.ts", text: typescript })).toEqual([]);
+    const url = { path: "s.swift", text: 'private let vectorUrl = "https://bridge.local/v1"' };
+    expect(findVectorDrift(url, { path: "t.ts", text: 'expect(url).toBe("https://bridge.local/v1");' })).toEqual([]);
   });
 
   test("a vector constant the rule cannot read fails instead of being skipped", () => {
@@ -175,6 +198,15 @@ describe("ADR rules", () => {
     expect(findAcceptedAdrEdit("docs/adr/008-p.md", base, base.replace(/\n/g, "\r\n"))).toEqual([]);
   });
 
+  test("a superseded or deprecated record stays frozen", () => {
+    const path = "docs/adr/008-p.md";
+    const superseded = adr("Superseded by ADR 011.", "Bearer tokens were rejected.");
+    expect(findAcceptedAdrEdit(path, superseded, adr("Superseded by ADR 011.", "Bearer tokens were chosen."))).toHaveLength(1);
+    expect(findAcceptedAdrEdit(path, superseded, adr("Accepted for v0.", "Bearer tokens were rejected."))).toHaveLength(1);
+    const deprecated = adr("Deprecated.", "Bearer tokens were rejected.");
+    expect(findAcceptedAdrEdit(path, deprecated, adr("Deprecated.", "Bearer tokens were chosen."))).toHaveLength(1);
+  });
+
   test("a proposed record may still be refined", () => {
     expect(findAcceptedAdrEdit("docs/adr/001-p.md", adr("Proposed.", "Draft."), adr("Proposed.", "Refined draft."))).toEqual([]);
   });
@@ -220,6 +252,19 @@ describe("checkRepository", () => {
     });
     const gaps = checkRepository(root, undefined).filter((v) => v.rule === "workspace-typechecked");
     expect(gaps.map((v) => v.file)).toEqual(["pkgs/a/src/hidden/y.ts"]);
+  });
+
+  test("a new ADR counts before it is added, so superseding passes locally", () => {
+    const row = (number: string, slug: string, status: string) => `| [${number}](${number}-${slug}.md) | T | ${status} |\n`;
+    const { root } = gitRepo({
+      "docs/adr/README.md": row("008", "p", "Accepted for v0"),
+      "docs/adr/008-p.md": adr("Accepted for v0.", "Bearer tokens were rejected."),
+    });
+    const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+    writeFileSync(join(root, "docs/adr/008-p.md"), adr("Superseded by ADR 011.", "Bearer tokens were rejected."));
+    writeFileSync(join(root, "docs/adr/011-q.md"), adr("Accepted for v0.", "Bearer tokens are rejected again."));
+    writeFileSync(join(root, "docs/adr/README.md"), row("008", "p", "Superseded by ADR 011") + row("011", "q", "Accepted for v0"));
+    expect(checkRepository(root, base).filter((v) => v.rule.startsWith("adr-"))).toEqual([]);
   });
 
   test("with a base it checks commit messages and accepted ADRs since that base", () => {

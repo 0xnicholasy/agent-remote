@@ -35,9 +35,11 @@ function pattern(file: SourceFile, rule: string, regex: RegExp, message: (match:
 }
 
 // Characters that render as emoji: default-emoji-presentation pictographs (this includes flag
-// halves), skin-tone modifiers, and the U+FE0F selector that turns a text symbol into an emoji.
-// Text-default symbols such as the copyright sign, arrows and box drawing stay allowed.
-const EMOJI = /\p{Emoji_Presentation}|\p{Emoji_Modifier}|\u{FE0F}/gu;
+// halves), skin-tone modifiers, the U+FE0F selector that turns a text symbol into an emoji, and
+// the pictographs of the Miscellaneous Symbols and Dingbats blocks (warning sign, heavy check
+// mark, heart), which many clients draw as emoji even without the selector. Letterlike symbols
+// (copyright, trademark, information), arrows, geometric shapes and box drawing stay allowed.
+const EMOJI = /\p{Emoji_Presentation}|\p{Emoji_Modifier}|\u{FE0F}|(?=[\u{2600}-\u{27BF}])\p{Extended_Pictographic}/gu;
 
 /** No emoji in code, docs, schemas or commit messages: some clients render them badly. */
 export function findEmoji(file: SourceFile): Violation[] {
@@ -148,11 +150,23 @@ function expectedForms(expression: string): { forms: Array<{ value: string; quot
   return { unreadable: true };
 }
 
+/** The `@Test` blocks of a Swift file, each running from its `@Test` to the next one. */
+function swiftTestBlocks(text: string): Array<{ start: number; body: string }> {
+  const starts = [...text.matchAll(/^[ \t]*@Test\b/gm)].map((match) => match.index ?? 0);
+  return starts.map((start, i) => ({ start, body: text.slice(start, starts[i + 1] ?? text.length) }));
+}
+
+/** A declaration's value without a trailing `// comment` (a `//` inside a string literal stays). */
+function withoutTrailingComment(expression: string): string {
+  return /^(.*?)\s*\/\/[^"]*$/.exec(expression)?.[1] ?? expression;
+}
+
 /**
  * The pairing and request-signing vectors are asserted as literals on both sides. Every Swift
- * `vector*` constant, and every 64-character hex digest the Swift suite expects, must be stated
- * in the TypeScript vector test, so editing one side alone fails here even on a runner that
- * cannot build the Swift package. A constant this rule cannot read is itself a violation.
+ * `vector*` constant, and every 64-character hex digest that a test using those constants
+ * expects, must be stated in the TypeScript vector test, so editing one side alone fails here
+ * even on a runner that cannot build the Swift package. A constant this rule cannot read is
+ * itself a violation. Tests that do not touch the vector may use any fixture digest.
  */
 export function findVectorDrift(swift: SourceFile, typescript: SourceFile): Violation[] {
   const violations: Violation[] = [];
@@ -164,7 +178,8 @@ export function findVectorDrift(swift: SourceFile, typescript: SourceFile): Viol
 
   if (declarations.length === 0) report(0, "no vector* constants found; the cross-language vector is gone");
   for (const match of declarations) {
-    const [, name = "", expression = ""] = match;
+    const [, name = "", declared = ""] = match;
+    const expression = withoutTrailingComment(declared);
     const expected = expectedForms(expression);
     if ("unreadable" in expected) {
       report(match.index ?? 0, `${name} = ${expression} is a form this rule cannot read; use a literal or extend tools/repo-rules`);
@@ -172,10 +187,14 @@ export function findVectorDrift(swift: SourceFile, typescript: SourceFile): Viol
       report(match.index ?? 0, `${name} = ${expression} is not stated in ${typescript.path}; change both sides together`);
     }
   }
-  for (const match of swift.text.matchAll(/(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])/g)) {
-    if (match[0] === EMPTY_DIGEST) continue; // SHA-256 of empty input: a universal constant, not part of the vector
-    if (!assertsLiteral(typescript.text, match[0], true)) {
-      report(match.index ?? 0, `digest ${match[0].slice(0, 12)}... is not stated in ${typescript.path}; change both sides together`);
+  for (const block of swiftTestBlocks(swift.text)) {
+    if (!/\bvector[A-Z]\w*/.test(block.body)) continue;
+    for (const match of block.body.matchAll(/(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])/g)) {
+      if (match[0] === EMPTY_DIGEST) continue; // SHA-256 of empty input: a universal constant, not part of the vector
+      if (!assertsLiteral(typescript.text, match[0], true)) {
+        const index = block.start + (match.index ?? 0);
+        report(index, `digest ${match[0].slice(0, 12)}... is not stated in ${typescript.path}; change both sides together`);
+      }
     }
   }
   return violations;
@@ -249,20 +268,21 @@ function withoutStatusLine(markdown: string): string {
 }
 
 /**
- * An accepted decision is never rewritten in place: a change gets a new ADR. The only edit an
- * accepted record takes is its status line changing to say it was superseded or deprecated.
+ * A decided record (accepted, superseded or deprecated) is never rewritten in place: a change
+ * gets a new ADR. The only edit it takes is its status line changing to say it was superseded
+ * or deprecated, and that stays true after it has been superseded or deprecated.
  */
 export function findAcceptedAdrEdit(path: string, base: string, head: string | undefined): Violation[] {
   const before = adrStatus(base);
-  if (before === undefined || !/^Accepted/i.test(before)) return [];
+  if (before === undefined || !/^(Accepted|Superseded|Deprecated)\b/i.test(before)) return [];
   const violation = (message: string) => [{ rule: "adr-accepted-immutable", file: path, line: 1, message }];
-  if (head === undefined) return violation("an accepted ADR was deleted; supersede it with a new ADR instead");
+  if (head === undefined) return violation("a decided ADR was deleted; supersede it with a new ADR instead");
   if (withoutStatusLine(head) !== withoutStatusLine(base)) {
-    return violation("an accepted ADR changed outside its status line; write a new ADR that supersedes it");
+    return violation("a decided ADR changed outside its status line; write a new ADR that supersedes it");
   }
   const after = adrStatus(head);
   if (after !== before && (after === undefined || !/^(Superseded|Deprecated)\b/i.test(after))) {
-    return violation(`an accepted ADR's status may only change to "Superseded by ..." or "Deprecated", not "${after ?? ""}"`);
+    return violation(`a decided ADR's status may only change to "Superseded by ..." or "Deprecated", not "${after ?? ""}"`);
   }
   return [];
 }

@@ -9,9 +9,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: check-${{ github.ref }}
-  # Cancel superseded PR runs only: every push to main keeps its own run, so the commit-range
-  # rules see each push's commits.
+  # A PR shares one group, so a new push cancels its superseded run. Each push to main gets its
+  # own group (keyed by commit), so no push run is cancelled or replaced while queued, and the
+  # commit-range rules see every push's commits.
+  group: check-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

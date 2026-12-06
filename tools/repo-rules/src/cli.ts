@@ -1,6 +1,7 @@
 /**
- * Runs every repository rule over the tracked files. With RULES_BASE set to a commit, it also
- * checks the commits since that base (messages) and the accepted ADRs as they were at that base.
+ * Runs every repository rule over the tracked files and the new, unignored ones not yet added.
+ * With RULES_BASE set to a commit, it also checks the commits since that base (messages) and the
+ * decided ADRs as they were at that base.
  *
  *   bun run rules                       # working tree only
  *   RULES_BASE=origin/main bun run rules
@@ -76,9 +77,11 @@ function readWorkspaces(root: string): Workspace[] {
 }
 
 export function checkRepository(root: string, base: string | undefined): Violation[] {
-  const tracked = git(root, ["ls-files", "-z"]).split("\0").filter(Boolean);
+  // Tracked files plus new ones not yet added (ignored files excluded), so a local run sees what
+  // the next commit will contain.
+  const paths = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).split("\0").filter(Boolean);
   const files: SourceFile[] = [];
-  for (const path of tracked) {
+  for (const path of paths) {
     const text = readText(root, path);
     if (text !== undefined) files.push({ path, text });
   }
@@ -111,8 +114,8 @@ export function checkRepository(root: string, base: string | undefined): Violati
   const adrs = files.filter((file) => adrNumber(file.path) !== undefined);
   if (adrIndex !== undefined) violations.push(...findAdrIndexDrift(adrIndex, adrs));
 
-  const trackedTypeScript = tracked.filter((path) => /\.(c|m)?tsx?$/.test(path));
-  violations.push(...findWorkspaceGaps(readWorkspaces(root), trackedTypeScript));
+  const typescriptPaths = paths.filter((path) => /\.(c|m)?tsx?$/.test(path));
+  violations.push(...findWorkspaceGaps(readWorkspaces(root), typescriptPaths));
 
   if (base !== undefined) {
     const log = git(root, ["log", "--format=%H%x00%B%x1e", `${base}..HEAD`]);
@@ -142,5 +145,5 @@ if (import.meta.main) {
     console.error(`\n${violations.length} repository rule violation(s).`);
     process.exit(1);
   }
-  console.log(`Repository rules: clean${base === undefined ? "" : ` (commits and accepted ADRs since ${base})`}.`);
+  console.log(`Repository rules: clean${base === undefined ? "" : ` (commits and decided ADRs since ${base})`}.`);
 }
