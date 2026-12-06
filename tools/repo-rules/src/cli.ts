@@ -7,7 +7,9 @@
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, relative } from "node:path";
+
+import ts from "typescript";
 
 import {
   adrNumber,
@@ -21,6 +23,7 @@ import {
   findWorkspaceGaps,
   type SourceFile,
   type Violation,
+  type Workspace,
 } from "./rules";
 
 const SWIFT_VECTOR = "protocol/swift/Tests/AgentRemoteProtocolTests/RequestSigningTests.swift";
@@ -37,6 +40,39 @@ function readText(root: string, path: string): string | undefined {
   const bytes = readFileSync(absolute);
   if (bytes.includes(0)) return undefined;
   return bytes.toString("utf8");
+}
+
+/** The root package.json workspaces, with glob entries such as `tools/*` expanded. */
+function workspacePaths(root: string): string[] {
+  const manifest: { workspaces?: string[] } = JSON.parse(readText(root, "package.json") ?? "{}");
+  return (manifest.workspaces ?? []).flatMap((entry) => {
+    if (!entry.includes("*")) return [entry.replace(/\/$/, "")];
+    const glob = new Bun.Glob(`${entry.replace(/\/$/, "")}/package.json`);
+    return [...glob.scanSync({ cwd: root, onlyFiles: true })].map((manifestPath) => dirname(manifestPath)).sort();
+  });
+}
+
+/** Each workspace's typecheck script and its tsconfig as tsc resolves it (JSONC, extends, globs). */
+function readWorkspaces(root: string): Workspace[] {
+  return workspacePaths(root).map((path) => {
+    const manifest: { scripts?: Record<string, string> } = JSON.parse(readText(root, `${path}/package.json`) ?? "{}");
+    const configPath = join(root, path, "tsconfig.json");
+    const hasTypecheck = manifest.scripts?.typecheck !== undefined;
+    if (!existsSync(configPath)) return { path, hasTypecheck, tsconfig: { error: "missing tsconfig.json" } };
+    const read = ts.readConfigFile(configPath, ts.sys.readFile);
+    if (read.error !== undefined) {
+      return { path, hasTypecheck, tsconfig: { error: ts.flattenDiagnosticMessageText(read.error.messageText, " ") } };
+    }
+    const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, dirname(configPath));
+    return {
+      path,
+      hasTypecheck,
+      tsconfig: {
+        strict: parsed.options.strict === true,
+        fileNames: parsed.fileNames.map((file) => relative(root, file)),
+      },
+    };
+  });
 }
 
 export function checkRepository(root: string, base: string | undefined): Violation[] {
@@ -75,14 +111,8 @@ export function checkRepository(root: string, base: string | undefined): Violati
   const adrs = files.filter((file) => adrNumber(file.path) !== undefined);
   if (adrIndex !== undefined) violations.push(...findAdrIndexDrift(adrIndex, adrs));
 
-  const manifest: { workspaces?: string[] } = JSON.parse(readText(root, "package.json") ?? "{}");
-  const workspaces = (manifest.workspaces ?? []).map((path) => ({
-    path,
-    packageJson: readText(root, `${path}/package.json`) ?? "{}",
-    tsconfig: readText(root, `${path}/tsconfig.json`),
-  }));
   const trackedTypeScript = tracked.filter((path) => /\.(c|m)?tsx?$/.test(path));
-  violations.push(...findWorkspaceGaps(workspaces, trackedTypeScript));
+  violations.push(...findWorkspaceGaps(readWorkspaces(root), trackedTypeScript));
 
   if (base !== undefined) {
     const log = git(root, ["log", "--format=%H%x00%B%x1e", `${base}..HEAD`]);

@@ -10,7 +10,9 @@ permissions:
 
 concurrency:
   group: check-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded PR runs only: every push to main keeps its own run, so the commit-range
+  # rules see each push's commits.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   typescript:
@@ -34,6 +36,10 @@ jobs:
             echo "No base commit for this event; skipping the commit-range rules."
             exit 0
           fi
+          if ! git cat-file -e "${RULES_BASE}^{commit}" 2>/dev/null; then
+            echo "Base commit $RULES_BASE is not in this clone (force-push?); skipping the commit-range rules."
+            exit 0
+          fi
           bun run rules
 
   swift-protocol:
@@ -41,10 +47,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
-      - name: Select the newest installed Xcode
+      - name: Select the newest installed release Xcode
         run: |
-          xcode="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
-          sudo xcode-select -s "$xcode"
+          xcode="$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -vi beta | sort -V | tail -1 || true)"
+          if [ -n "$xcode" ]; then sudo xcode-select -s "$xcode"; fi
           swift --version
       - name: Swift protocol package
         working-directory: protocol/swift

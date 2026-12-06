@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { checkRepository } from "./cli";
 import {
@@ -21,18 +21,35 @@ import {
 // Violating inputs are assembled at runtime so this file never contains what the rules ban.
 const ROCKET = String.fromCodePoint(0x1f680);
 const FLAG = String.fromCodePoint(0x1f1fa, 0x1f1f8);
+const WARNING_EMOJI = `⚠${String.fromCodePoint(0xfe0f)}`;
+const SKIN_TONE = String.fromCodePoint(0x1f3fb);
 const directive = (name: string) => `// @ts-${name}`;
+const suppression = (rule: string) => `// ${"biome"}-ignore ${rule}: reason`;
 
 const adr = (status: string, body: string) => `# ADR 008: Pairing\n\n## Status\n\n${status}\n\nDecided 2026-09-20.\n\n## Context\n\n${body}\n`;
 
+function gitRepo(files: Record<string, string>): { root: string; run: (...args: string[]) => string } {
+  const root = mkdtempSync(join(tmpdir(), "repo-rules-"));
+  const run = (...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: root, encoding: "utf8" }).trim();
+  run("init", "-q");
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  }
+  run("add", ".");
+  run("commit", "-q", "-m", "chore: initial");
+  return { root, run };
+}
+
 describe("no-emoji", () => {
-  test("flags pictographs and flags with their line", () => {
-    const found = findEmoji({ path: "docs/a.md", text: `fine\nship it ${ROCKET}\n${FLAG}` });
-    expect(found.map((v) => v.line)).toEqual([2, 3, 3]);
+  test("flags emoji-presentation pictographs, flags, skin tones and the emoji selector", () => {
+    const found = findEmoji({ path: "docs/a.md", text: `fine\nship it ${ROCKET}\n${FLAG}\n${WARNING_EMOJI} ${SKIN_TONE}` });
+    expect(found.map((v) => v.line)).toEqual([2, 3, 3, 4, 4]);
   });
 
-  test("allows arrows, dashes and box drawing", () => {
-    expect(findEmoji({ path: "docs/a.md", text: "a → b — c ─│" })).toEqual([]);
+  test("allows text symbols: copyright, trademark, arrows, dashes, box drawing, a bare warning sign", () => {
+    expect(findEmoji({ path: "LICENSE", text: "© 2026 ™ a → b ↔ c — ─│ ⚠ ℹ" })).toEqual([]);
   });
 });
 
@@ -42,13 +59,20 @@ describe("no-type-suppression", () => {
     expect(findTypeSuppressions({ path: "bridge/src/x.ts", text })).toHaveLength(3);
   });
 
-  test("ignores prose that mentions a directive", () => {
+  test("flags Biome suppressions that switch off the any or ts-ignore rules", () => {
+    const text = ["lint/suspicious/noExplicitAny", "lint/suspicious/noTsIgnore", "lint/suspicious", "lint"].map(suppression).join("\n");
+    expect(findTypeSuppressions({ path: "bridge/src/x.ts", text })).toHaveLength(4);
+  });
+
+  test("allows other reasoned suppressions and prose that mentions a directive", () => {
+    expect(findTypeSuppressions({ path: "bridge/src/x.ts", text: suppression("lint/correctness/useYield") })).toEqual([]);
+    expect(findTypeSuppressions({ path: "bridge/src/x.ts", text: suppression("lint/suspicious/noDoubleEquals") })).toEqual([]);
     expect(findTypeSuppressions({ path: "CONTRIBUTING.md", text: directive("ignore") })).toEqual([]);
   });
 });
 
 describe("Watch source rules", () => {
-  const toolbar = "ToolbarItem(placement: .topBarTrailing) { Button(\"x\") {} }";
+  const toolbar = 'ToolbarItem(placement: .topBarTrailing) { Button("x") {} }';
 
   test(".topBarTrailing is banned in Watch sources only", () => {
     expect(findWatchToolbarPlacement({ path: "apps/watchos/Sources/V.swift", text: toolbar })).toHaveLength(1);
@@ -66,17 +90,45 @@ describe("Watch source rules", () => {
 describe("signing-vector-shared", () => {
   const swift = {
     path: "RequestSigningTests.swift",
-    text: 'private let vectorKeyId = "key_4217872d"\nprivate let vectorCode = 487\n',
+    text: [
+      'private let vectorKeyId = "key_4217872d"',
+      "private let vectorCode = 487",
+      'private let vectorScalarHex = String(repeating: "11", count: 32)',
+      "struct S {",
+      '    private static let vectorBody = Data(#"{"a":1}"#.utf8)',
+      "}",
+      '#expect(RequestSigning.bodySHA256(nil) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")',
+    ].join("\n"),
   };
+  const typescript = [
+    'expect(keyId).toBe("key_4217872d");',
+    "expect(code).toBe(487);",
+    'const key = privateKeyFromRawScalar("11".repeat(32));',
+    'const bodySha256 = "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862";',
+  ].join("\n");
 
-  test("passes when both sides assert the same literals", () => {
-    const typescript = { path: "vector.test.ts", text: 'expect(id).toBe("key_4217872d");\nexpect(code).toBe(487);' };
-    expect(findVectorDrift(swift, typescript)).toEqual([]);
+  test("passes when both sides state the same values, bodies by their SHA-256", () => {
+    expect(findVectorDrift(swift, { path: "vector.test.ts", text: typescript })).toEqual([]);
   });
 
-  test("fails when one side changes alone", () => {
-    const typescript = { path: "vector.test.ts", text: 'expect(id).toBe("key_00000000");\nexpect(code).toBe(487);' };
-    expect(findVectorDrift(swift, typescript).map((v) => v.line)).toEqual([1]);
+  test("fails when one side changes alone, including indented static constants", () => {
+    const changed = typescript.replace("key_4217872d", "key_00000000").replace("015abd7f", "015abd70");
+    expect(findVectorDrift(swift, { path: "vector.test.ts", text: changed }).map((v) => v.line)).toEqual([1, 5]);
+  });
+
+  test("a value mentioned only in a comment does not count", () => {
+    const commented = typescript.replace("expect(code).toBe(487);", "// the code is 487");
+    expect(findVectorDrift(swift, { path: "vector.test.ts", text: commented }).map((v) => v.line)).toEqual([2]);
+  });
+
+  test("an expected digest in the Swift suite must be stated too", () => {
+    const withDigest = { ...swift, text: `${swift.text}\nlet expected = """\nv1\n${"ab".repeat(32)}\n"""` };
+    expect(findVectorDrift(withDigest, { path: "vector.test.ts", text: typescript })).toHaveLength(1);
+  });
+
+  test("a vector constant the rule cannot read fails instead of being skipped", () => {
+    const opaque = { path: "s.swift", text: "private let vectorKey = makeKey()" };
+    expect(findVectorDrift(opaque, { path: "t.ts", text: "" })[0]?.message).toContain("cannot read");
   });
 
   test("fails when the Swift vector disappears", () => {
@@ -87,48 +139,67 @@ describe("signing-vector-shared", () => {
 describe("ADR rules", () => {
   test("reads the status line and the index table", () => {
     expect(adrStatus(adr("Accepted for v0.", "x"))).toBe("Accepted for v0");
-    const index = adrIndexStatuses("| ADR | Title | Status |\n| --- | --- | --- |\n| [008](008-p.md) | Pairing | Accepted for v0 |\n| 005 | Runtime | Planned |\n");
-    expect([...index]).toEqual([["008", "Accepted for v0"]]);
+    expect(adrStatus(adr("Accepted for v0.", "x").replace(/\n/g, "\r\n"))).toBe("Accepted for v0");
+    const index = adrIndexStatuses("| ADR | Title | Status |\n| --- | --- | --- |\n| [008](008-p.md) | Pairing | Accepted for v0. |\n| 005 | Runtime | Planned |\n");
+    expect([...index]).toEqual([["008", ["Accepted for v0"]]]);
   });
 
-  test("index and record must agree", () => {
-    const readme = { path: "docs/adr/README.md", text: "| [008](008-p.md) | Pairing | Proposed |\n" };
+  test("index and records must agree, once each, both ways", () => {
     const record = { path: "docs/adr/008-p.md", text: adr("Accepted for v0.", "x") };
-    expect(findAdrIndexDrift(readme, [record])).toHaveLength(1);
-    expect(findAdrIndexDrift({ ...readme, text: "| [008](008-p.md) | Pairing | Accepted for v0 |\n" }, [record])).toEqual([]);
+    const row = (status: string) => `| [008](008-p.md) | Pairing | ${status} |\n`;
+    const readme = (text: string) => ({ path: "docs/adr/README.md", text });
+    expect(findAdrIndexDrift(readme(row("Accepted for v0")), [record])).toEqual([]);
+    expect(findAdrIndexDrift(readme(row("Proposed")), [record])).toHaveLength(1);
+    expect(findAdrIndexDrift(readme(row("Accepted for v0") + row("Accepted for v0")), [record])).toHaveLength(1);
+    expect(findAdrIndexDrift(readme(`${row("Accepted for v0")}| [011](011-x.md) | Next | Proposed |\n`), [record])).toHaveLength(1);
   });
 
-  test("an accepted record may change only its Status section", () => {
+  test("an accepted record may only change its status line to superseded or deprecated", () => {
     const base = adr("Accepted for v0.", "Bearer tokens were rejected.");
-    expect(findAcceptedAdrEdit("docs/adr/008-p.md", base, adr("Superseded by ADR 011.", "Bearer tokens were rejected."))).toEqual([]);
-    expect(findAcceptedAdrEdit("docs/adr/008-p.md", base, adr("Accepted for v0.", "Bearer tokens were chosen."))).toHaveLength(1);
-    expect(findAcceptedAdrEdit("docs/adr/008-p.md", base, undefined)).toHaveLength(1);
+    const path = "docs/adr/008-p.md";
+    expect(findAcceptedAdrEdit(path, base, adr("Superseded by ADR 011.", "Bearer tokens were rejected."))).toEqual([]);
+    expect(findAcceptedAdrEdit(path, base, adr("Accepted for v0.", "Bearer tokens were chosen."))).toHaveLength(1);
+    expect(findAcceptedAdrEdit(path, base, adr("Rejected.", "Bearer tokens were rejected."))).toHaveLength(1);
+    expect(findAcceptedAdrEdit(path, base, undefined)).toHaveLength(1);
+  });
+
+  test("new decision text cannot hide inside the Status section", () => {
+    const base = adr("Accepted for v0.", "Bearer tokens were rejected.");
+    const head = base.replace("Decided 2026-09-20.", "Decided 2026-09-20.\n\nWe now also accept bearer tokens.");
+    expect(findAcceptedAdrEdit("docs/adr/008-p.md", base, head)).toHaveLength(1);
+  });
+
+  test("a Status section at the end of the file and CRLF line endings still compare", () => {
+    const base = "# ADR 008\n\n## Context\n\nx\n\n## Status\n\nAccepted for v0.\n";
+    expect(findAcceptedAdrEdit("docs/adr/008-p.md", base, base.replace("Accepted for v0.", "Superseded by ADR 011."))).toEqual([]);
+    expect(findAcceptedAdrEdit("docs/adr/008-p.md", base, base.replace(/\n/g, "\r\n"))).toEqual([]);
   });
 
   test("a proposed record may still be refined", () => {
-    const base = adr("Proposed.", "Draft.");
-    expect(findAcceptedAdrEdit("docs/adr/001-p.md", base, adr("Proposed.", "Refined draft."))).toEqual([]);
+    expect(findAcceptedAdrEdit("docs/adr/001-p.md", adr("Proposed.", "Draft."), adr("Proposed.", "Refined draft."))).toEqual([]);
   });
 });
 
 describe("workspace-typechecked", () => {
-  const strict = JSON.stringify({ compilerOptions: { strict: true }, include: ["src"] });
-  const typed = JSON.stringify({ scripts: { typecheck: "tsc --noEmit" } });
+  const strict = { strict: true, fileNames: ["bridge/src/a.ts"] };
 
   test("a strict, typechecked workspace covering its files passes", () => {
-    expect(findWorkspaceGaps([{ path: "bridge", packageJson: typed, tsconfig: strict }], ["bridge/src/a.ts"])).toEqual([]);
+    expect(findWorkspaceGaps([{ path: "bridge", hasTypecheck: true, tsconfig: strict }], ["bridge/src/a.ts"])).toEqual([]);
   });
 
-  test("a missing typecheck script, loose config or uncovered file fails", () => {
-    const loose = JSON.stringify({ compilerOptions: { strict: false }, include: ["src"] });
+  test("a missing typecheck script, loose or unreadable config, or uncovered file fails", () => {
     const found = findWorkspaceGaps(
-      [{ path: "bridge", packageJson: "{}", tsconfig: loose }],
+      [
+        { path: "bridge", hasTypecheck: false, tsconfig: { ...strict, strict: false } },
+        { path: "tools", hasTypecheck: true, tsconfig: { error: "missing tsconfig.json" } },
+      ],
       ["bridge/src/a.ts", "bridge/scripts/b.ts"],
     );
     expect(found.map((v) => v.message)).toEqual([
       "no typecheck script, so bun run typecheck skips this workspace",
       "compilerOptions.strict must be true",
-      "not inside any workspace tsconfig include, so tsc never checks it",
+      "missing tsconfig.json",
+      "not in any workspace tsconfig's file list, so tsc never checks it",
     ]);
   });
 });
@@ -139,20 +210,21 @@ describe("checkRepository", () => {
     expect(checkRepository(root, undefined)).toEqual([]);
   });
 
-  test("with a base it checks commit messages and accepted ADRs since that base", () => {
-    const root = mkdtempSync(join(tmpdir(), "repo-rules-"));
-    const run = (...args: string[]) =>
-      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], {
-        cwd: root,
-        encoding: "utf8",
-      }).trim();
-    run("init", "-q");
-    mkdirSync(join(root, "docs/adr"), { recursive: true });
-    writeFileSync(join(root, "docs/adr/008-p.md"), adr("Accepted for v0.", "Bearer tokens were rejected."));
-    run("add", ".");
-    run("commit", "-q", "-m", "docs: accept ADR 008");
-    const base = run("rev-parse", "HEAD");
+  test("resolves workspace globs and tsconfigs the way tsc does (JSONC, include globs, exclude)", () => {
+    const { root } = gitRepo({
+      "package.json": JSON.stringify({ workspaces: ["pkgs/*"] }),
+      "pkgs/a/package.json": JSON.stringify({ scripts: { typecheck: "tsc --noEmit" } }),
+      "pkgs/a/tsconfig.json": '{\n  // comments and trailing commas are valid here\n  "compilerOptions": { "strict": true, },\n  "include": ["src/**/*.ts"],\n  "exclude": ["src/hidden"],\n}\n',
+      "pkgs/a/src/x.ts": "export const x = 1;\n",
+      "pkgs/a/src/hidden/y.ts": "export const y = 1;\n",
+    });
+    const gaps = checkRepository(root, undefined).filter((v) => v.rule === "workspace-typechecked");
+    expect(gaps.map((v) => v.file)).toEqual(["pkgs/a/src/hidden/y.ts"]);
+  });
 
+  test("with a base it checks commit messages and accepted ADRs since that base", () => {
+    const { root, run } = gitRepo({ "docs/adr/008-p.md": adr("Accepted for v0.", "Bearer tokens were rejected.") });
+    const base = run("rev-parse", "HEAD");
     writeFileSync(join(root, "docs/adr/008-p.md"), adr("Accepted for v0.", "Bearer tokens were chosen."));
     run("commit", "-q", "-am", `docs: rewrite ADR 008 ${ROCKET}`);
 
