@@ -24,8 +24,17 @@ jobs:
         with:
           bun-version: 1.3.5
       - run: bun install --frozen-lockfile
-      - name: Lint, typecheck, test
+      - name: Lint, typecheck, repository rules, test
         run: bun run check
+      - name: Repository rules for the commits in this change
+        env:
+          RULES_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$RULES_BASE" ] || [ -z "${RULES_BASE//0/}" ]; then
+            echo "No base commit for this event; skipping the commit-range rules."
+            exit 0
+          fi
+          bun run rules
 
   swift-protocol:
     runs-on: macos-latest
